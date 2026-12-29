@@ -3,6 +3,9 @@
 #include <signal.h>
 #include <unistd.h>
 #include <cjson/cJSON.h>
+#include <time.h>
+#define MAX_DEVICES 32
+#include <string.h>
 
 static volatile sig_atomic_t running = 1;
 
@@ -11,6 +14,81 @@ static void handleSigint(int sig) {
     running = 0;
 }
 
+typedef struct {
+    char device_id[64];
+    double temperature;
+    double humidity;
+    int battery;
+    long long timestamp;
+} Telemetry;
+
+typedef struct {
+    Telemetry devices[MAX_DEVICES];
+    size_t count;
+} DeviceList;
+
+
+static Telemetry *findDevice(DeviceList *list, const char *id){
+    for(size_t i=0;i<=list->count;i++){
+        if(strcmp(list->devices[i].device_id, id) == 0){
+            return &list->devices[i];
+        }
+    }
+    return NULL;
+}
+
+//returns false if the list is full
+static bool updateDevice(DeviceList *list, const Telemetry *t){
+    Telemetry *p = findDevice(list,t->device_id);
+    if(p == NULL){
+        if(list->count >= MAX_DEVICES){
+            return false;
+        }
+        list->devices[list->count++] = *t;
+    }
+    else{
+        *p = *t;
+        return true;
+    }
+    return false;
+}
+
+static bool getNumber(const cJSON *obj, const char *name, double *out) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, name);
+    if (!cJSON_IsNumber(item)) {
+        return false;
+    }
+    *out = item->valuedouble;
+    return true;
+}
+
+static bool parseTelemetry(const char *text, size_t len, Telemetry *t) {
+    cJSON *json = cJSON_ParseWithLength(text, len);
+    if (json == NULL) {
+        return false;
+    }
+
+    bool ok = false;
+    double ts;
+    double battery;
+
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(json, "device_id");
+    if (!cJSON_IsString(id) || id->valuestring == NULL) goto done;
+    snprintf(t->device_id, sizeof t->device_id, "%s", id->valuestring);
+
+    if (!getNumber(json, "temperature", &t->temperature)) goto done;
+    if (!getNumber(json, "humidity", &t->humidity)) goto done;
+    if (!getNumber(json, "battery", &battery)) goto done;
+    t->battery = (int)battery;
+    if (!getNumber(json, "timestamp", &ts)) goto done;
+    t->timestamp = (long long)ts;
+
+    ok = true;
+
+done:
+    cJSON_Delete(json);
+    return ok;
+}
 
 static void on_connect(struct mosquitto *mosq, void *userdata, int rc) 
 {
@@ -28,63 +106,23 @@ static void on_connect(struct mosquitto *mosq, void *userdata, int rc)
 static void on_message(struct mosquitto *mosq, void *userdata,
                        const struct mosquitto_message *msg) 
 {
-    (void)userdata;
+    //(void)userdata;
     (void)mosq;
     
-    cJSON *json = cJSON_Parse(msg->payload);
-    if (json == NULL){
-        fprintf(stderr, "malformed JSON on %s\n", msg->topic);
+    Telemetry t;
+    if (!parseTelemetry(msg->payload, msg->payloadlen, &t)) {
+        fprintf(stderr, "Invalid telemetry on %s\n", msg->topic);
         return;
     }
-    //id
-    cJSON *device_id_json = cJSON_GetObjectItemCaseSensitive(json, "device_id");
-    if (!cJSON_IsString(device_id_json) || (device_id_json->valuestring == NULL)) {
-        fprintf(stderr, "missing device_id on %s\n", msg->topic);
-        cJSON_Delete(json);
-        return;
-    }
-    char *device_id = device_id_json->valuestring;
-
-    //temperature
-    cJSON *temperature_json = cJSON_GetObjectItemCaseSensitive(json, "temperature");
-    if (!cJSON_IsNumber(temperature_json)) {
-        fprintf(stderr, "missing temperature on %s\n", msg->topic);
-        cJSON_Delete(json);
-        return;
-    }
-    double temperature = temperature_json->valuedouble;
-
-    //humidity
-    cJSON *humidity_json = cJSON_GetObjectItemCaseSensitive(json, "humidity");
-    if (!cJSON_IsNumber(humidity_json)) {
-        fprintf(stderr, "missing humidity on %s\n", msg->topic);
-        cJSON_Delete(json);
-        return;
-    }
-    double humidity = humidity_json->valuedouble;
-
-    //battery
-    cJSON *battery_json = cJSON_GetObjectItemCaseSensitive(json, "battery");
-    if (!cJSON_IsNumber(battery_json)) {
-        fprintf(stderr, "missing battery on %s\n", msg->topic);
-        cJSON_Delete(json);
-        return;
-    }
-    int battery = battery_json->valueint;
-
-    //timestamp
-    cJSON *timestamp_json = cJSON_GetObjectItemCaseSensitive(json, "timestamp");
-    if (!cJSON_IsNumber(timestamp_json)) {
-        fprintf(stderr, "missing timestamp on %s\n", msg->topic);
-        cJSON_Delete(json);
-        return;
-    }
-    long long timestamp = (long long)timestamp_json->valueint;
-
+    updateDevice(userdata,&t);
     //printf("%s: %.*s\n", msg->topic, msg->payloadlen, (char *)msg->payload);
-    printf("reading from %s:\n  temp: %f, humidity: %f, battery: %i, timestamp: %i\n",device_id,temperature,humidity,battery,timestamp);
+    time_t ts = (time_t)(&t)->timestamp;
+    struct tm tm;
+    localtime_r(&ts, &tm);
 
-    cJSON_Delete(json);
+    char timeText[16];
+    strftime(timeText, sizeof timeText, "%H:%M:%S", &tm);
+    printf("reading from %s:\n  temp: %.2f, humidity: %.2f, battery: %i, timestamp: [%s]\n",t.device_id,t.temperature,t.humidity,t.battery,timeText);
     
     //change topic later
     //mosquitto_publish(mosq, NULL, "iot/devices/<device_id>/alert", msg->payloadlen, msg->payload, msg->qos, msg->retain);
@@ -95,8 +133,9 @@ static void on_message(struct mosquitto *mosq, void *userdata,
 int main(void)
 { 
     struct mosquitto *mosq;
+    DeviceList devices = {0};
     mosquitto_lib_init();
-    mosq = mosquitto_new(NULL,true,NULL);
+    mosq = mosquitto_new(NULL,true,&devices);
     mosquitto_connect_callback_set(mosq, on_connect);
     mosquitto_message_callback_set(mosq, on_message);
 
@@ -120,6 +159,6 @@ int main(void)
     mosquitto_destroy(mosq);
     mosquitto_lib_cleanup();
 
-    printf("hello\n");
+    printf("%i\n",devices.devices[0].battery);
     return 0;
 }
