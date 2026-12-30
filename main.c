@@ -105,9 +105,15 @@ static bool parseTelemetry(const char *text, size_t len, Telemetry *t) {
 
     if (!getNumber(json, "temperature", &t->temperature)) goto done;
     if (!getNumber(json, "humidity", &t->humidity)) goto done;
-    else if(t->humidity>100 || t->humidity<0) goto done;
+    if (t->humidity < 0 || t->humidity > 100) {
+        fprintf(stderr, "Invalid humidity value: %.2f\n", t->humidity);
+        goto done;
+    }
     if (!getNumber(json, "battery", &battery)) goto done;
-    else if(t->battery>100 || t-> battery<0) goto done;
+    if (battery < 0 || battery > 100 || battery != (int)battery) {
+        fprintf(stderr, "Invalid battery value: %.2f\n", battery);
+        goto done;
+    }
     t->battery = (int)battery;
     if (!getNumber(json, "timestamp", &ts)) goto done;
     t->timestamp = (long long)ts;
@@ -123,20 +129,17 @@ static void publish_alert(struct mosquitto *mosq, Telemetry *device, char topic[
     char *alertstring;
     double value;
     switch(alert){
-    case HIGH_TEMPERATURE:
-    {
+    case HIGH_TEMPERATURE:{
         alertstring = "HIGH_TEMPERATURE";
         value = device->temperature;
         break;
     }
-    case HIGH_HUMIDITY:
-    {
+    case HIGH_HUMIDITY:{
         alertstring = "HIGH_HUMIDITY";
         value = device->humidity;
         break;
     }
-    case LOW_BATTERY:
-    {
+    case LOW_BATTERY:{
         alertstring = "LOW_BATTERY";
         value = device->battery;
         break;
@@ -187,9 +190,10 @@ static void on_connect(struct mosquitto *mosq, void *userdata, int rc)
 }
 static void on_disconnect(struct mosquitto *mosq, void *userdata, int rc) {
     (void)mosq;
-    (void)userdata;
+    AppContext *ctx = userdata;
     if (rc != 0) {
         fprintf(stderr, "connection lost, reconnecting...\n");
+        logLine(ctx->log, "Connection lost, reconnecting...\n");
     }
 }
 
@@ -200,11 +204,13 @@ static void on_message(struct mosquitto *mosq, void *userdata,
     Telemetry t;
     if (!parseTelemetry(msg->payload, msg->payloadlen, &t)) {
         fprintf(stderr, "invalid telemetry on %s\n", msg->topic);
+        logLine(ctx->log, "Invalid telemetry on %s\n", msg->topic);
         return;
     }
     bool ok = updateDevice(ctx,&t);
     if(!ok){
-        printf("could not add new device, list might be full");
+        fprintf(stderr, "could not add new device, device list might be full\n");
+        logLine(ctx->log, "could not add new device, device list might be full\n");
     }
     //printf("%s: %.*s\n", msg->topic, msg->payloadlen, (char *)msg->payload);
     time_t ts = (time_t)t.timestamp;
@@ -254,10 +260,11 @@ int main(int argc, char **argv)
     int opt;
     while ((opt = getopt(argc, argv, "H:P:o:h")) != -1) {
         switch (opt) {
-            case 'H': //host
+            case 'H':{ //host
                 ctx.host = optarg;
                 break;
-            case 'P': //port
+            }
+            case 'P':{ //port
                 char *end;
                 long longport = strtol(optarg, &end, 10);
 
@@ -267,18 +274,21 @@ int main(int argc, char **argv)
                 }
                 ctx.port = (int)longport;
                 break;
-            case 'o': //optional log file
+            }
+            case 'o':{ //optional log file
                 logPath = optarg;
                 break;
-            case 'h': //help
+            }
+            case 'h':{ //help
                 print_usage(argv[0]);
                 return 0;
-            default:
+            }
+            default:{
                 print_usage(argv[0]);
                 return 1;
+            }
         }
     }
-    
     if (logPath != NULL) {
         ctx.log = fopen(logPath, "a");
         if (ctx.log == NULL) {
@@ -286,10 +296,16 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-
     struct mosquitto *mosq;
     mosquitto_lib_init();
     mosq = mosquitto_new(NULL,true,&ctx);
+    if(mosq == NULL){
+        mosquitto_lib_cleanup();
+        if (ctx.log != NULL) fclose(ctx.log);
+        fprintf(stderr, "Could not create MQTT client\n");
+        return 1;
+    }
+
     mosquitto_connect_callback_set(mosq, on_connect);
     mosquitto_message_callback_set(mosq, on_message);
     mosquitto_disconnect_callback_set(mosq, on_disconnect);
@@ -302,26 +318,34 @@ int main(int argc, char **argv)
         fprintf(stderr, "could not start network loop: %s\n", mosquitto_strerror(rc));
         mosquitto_destroy(mosq);
         mosquitto_lib_cleanup();
+        if (ctx.log != NULL) fclose(ctx.log);
         return 1;
     }
 
 
     rc = mosquitto_connect_async(mosq, ctx.host, ctx.port, 60);
-    printf("connecting to %s:%i\n",ctx.host,ctx.port);
     if (rc != MOSQ_ERR_SUCCESS) {
-        fprintf(stderr, "could not start connecting: %s\n", mosquitto_strerror(rc));
+        fprintf(stderr, "Could not start connecting: %s\n", mosquitto_strerror(rc));
+        mosquitto_loop_stop(mosq, true);
+        mosquitto_destroy(mosq);
+        mosquitto_lib_cleanup();
+        if (ctx.log != NULL) fclose(ctx.log);
+        return 1;
     }
+    printf("connecting to %s:%i\n",ctx.host,ctx.port);
+
     while (running) {
         sleep(1);
     }
 
     mosquitto_disconnect(mosq);
     mosquitto_loop_stop(mosq, false);
+    mosquitto_destroy(mosq);
+    mosquitto_lib_cleanup();
     if (ctx.log != NULL) {
         fclose(ctx.log);
     }
-    mosquitto_destroy(mosq);
-    mosquitto_lib_cleanup();
+
 
     return 0;
 }
