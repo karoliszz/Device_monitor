@@ -3,3 +3,5 @@ venv/
 *.o
 *.log
 *.pdf
+test_telemetry
+__pycache__/

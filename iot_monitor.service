@@ -1,0 +1,13 @@
+[Unit]
+Description=MQTT IoT Device Monitor
+After=network-online.target mosquitto.service
+Wants=network-online.target mosquitto.service
+
+[Service]
+ExecStart=/usr/local/bin/iot_monitor -H localhost -P 1883
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target

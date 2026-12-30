@@ -13,22 +13,14 @@
 #define MAX_DEVICES 32
 #define OFFLINE_AFTER 10
 
+#include "telemetry.h"
+
 static volatile sig_atomic_t running = 1;
 
 static void handleSigint(int sig) {
     (void)sig;
     running = 0;
 }
-
-typedef struct {
-    char device_id[64];
-    double temperature;
-    double humidity;
-    int battery;
-    long long timestamp;
-    time_t lastSeen;
-
-} Telemetry;
 
 typedef struct {
     Telemetry devices[MAX_DEVICES];
@@ -89,54 +81,6 @@ static bool updateDevice(AppContext *ctx, const Telemetry *t){
     }
     return true;
 }
-
-
-
-static bool getNumber(const cJSON *obj, const char *name, double *out) {
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, name);
-    if (!cJSON_IsNumber(item)) {
-        return false;
-    }
-    *out = item->valuedouble;
-    return true;
-}
-
-static bool parseTelemetry(const char *text, size_t len, Telemetry *t) {
-    cJSON *json = cJSON_ParseWithLength(text, len);
-    if (json == NULL) {
-        return false;
-    }
-
-    bool ok = false;
-    double ts;
-    double battery;
-
-    const cJSON *id = cJSON_GetObjectItemCaseSensitive(json, "device_id");
-    if (!cJSON_IsString(id) || id->valuestring == NULL) goto done;
-    snprintf(t->device_id, sizeof t->device_id, "%s", id->valuestring);
-
-    if (!getNumber(json, "temperature", &t->temperature)) goto done;
-    if (!getNumber(json, "humidity", &t->humidity)) goto done;
-    if (t->humidity < 0 || t->humidity > 100) {
-        fprintf(stderr, "Invalid humidity value: %.2f\n", t->humidity);
-        goto done;
-    }
-    if (!getNumber(json, "battery", &battery)) goto done;
-    if (battery < 0 || battery > 100 || battery != (int)battery) {
-        fprintf(stderr, "Invalid battery value: %.2f\n", battery);
-        goto done;
-    }
-    t->battery = (int)battery;
-    if (!getNumber(json, "timestamp", &ts)) goto done;
-    t->timestamp = (long long)ts;
-
-    ok = true;
-
-done:
-    cJSON_Delete(json);
-    return ok;
-}
-
 
 static void publish_alert(struct mosquitto *mosq, Telemetry *device, char topic[128], enum Alert alert, AppContext *ctx){
     char *alertstring;
@@ -240,14 +184,12 @@ static void on_message(struct mosquitto *mosq, void *userdata,
         logLine(ctx->log, "could not add new device, device list might be full\n");
     }
     
-    //printf("%s: %.*s\n", msg->topic, msg->payloadlen, (char *)msg->payload);
     time_t ts = (time_t)t.timestamp;
     struct tm tm;
     localtime_r(&ts, &tm);
 
     char timeText[16];
     strftime(timeText, sizeof timeText, "%H:%M:%S", &tm);
-    //printf("reading from %s:\n  temp: %.2f, humidity: %.2f, battery: %i, timestamp: [%s]\n",t.device_id,t.temperature,t.humidity,t.battery,timeText);
     printf("\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\nTime since last message: %ld s\n",timeText,t.device_id,t.temperature,t.humidity,t.battery,timesincelm);
     logLine(ctx->log,"\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\nTime since last message: %ld s\n",timeText,t.device_id,t.temperature,t.humidity,t.battery,timesincelm);
 
@@ -305,6 +247,8 @@ static void printSummary(AppContext *ctx) {
 
 int main(int argc, char **argv)
 { 
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     AppContext ctx = {0};
     pthread_mutex_init(&ctx.lock, NULL);
     ctx.host = "localhost";
@@ -342,7 +286,7 @@ int main(int argc, char **argv)
                 print_usage(argv[0]);
                 return 0;
             }
-            case 't':{
+            case 't':{ //temperature
                 char *end;
                 double tempt = strtod(optarg, &end);
 
@@ -353,7 +297,7 @@ int main(int argc, char **argv)
                 ctx.tempT = tempt;
                 break;
             }
-            case 'u':{
+            case 'u':{ //humidity (h and H were taken so u for hUmidity)
                 char *end;
                 double tempu = strtod(optarg, &end);
 
@@ -364,7 +308,7 @@ int main(int argc, char **argv)
                 ctx.humidT = tempu;
                 break;
             }
-            case 'b':{
+            case 'b':{ //battery
                 char *end;
                 long longb = strtol(optarg, &end, 10);
 
@@ -375,7 +319,7 @@ int main(int argc, char **argv)
                 ctx.batteryT = longb;
                 break;
             }
-            case 'q': {
+            case 'q': {//qos level
                 char *end;
                 long value = strtol(optarg, &end, 10);
                 if (end == optarg || *end != '\0' || value < 0 || value > 1) {
@@ -414,6 +358,7 @@ int main(int argc, char **argv)
     mosquitto_reconnect_delay_set(mosq, 1, 30, true);
 
     signal(SIGINT, handleSigint);
+    signal(SIGTERM, handleSigint);
     
     int rc = mosquitto_loop_start(mosq);
     if (rc != MOSQ_ERR_SUCCESS) {
