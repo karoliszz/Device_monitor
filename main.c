@@ -8,7 +8,10 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <math.h>
+#include <pthread.h>
 #define MAX_DEVICES 32
+#define OFFLINE_AFTER 10
 
 static volatile sig_atomic_t running = 1;
 
@@ -23,6 +26,8 @@ typedef struct {
     double humidity;
     int battery;
     long long timestamp;
+    time_t lastSeen;
+
 } Telemetry;
 
 typedef struct {
@@ -37,10 +42,15 @@ enum Alert {
 };
 
 typedef struct {
+    pthread_mutex_t lock; 
+    int qos;
     DeviceList deviceList;
     FILE *log;
     int port;
     char *host;
+    double tempT;
+    double humidT;
+    int batteryT;
 } AppContext;
 
 static void logLine(FILE *log, const char *format, ...) {
@@ -71,9 +81,11 @@ static bool updateDevice(AppContext *ctx, const Telemetry *t){
             return false;
         }
         ctx->deviceList.devices[ctx->deviceList.count++] = *t;
+        ctx->deviceList.devices[ctx->deviceList.count-1].lastSeen = time(NULL);
     }
     else{
         *p = *t;
+        p->lastSeen = time(NULL);
     }
     return true;
 }
@@ -125,6 +137,7 @@ done:
     return ok;
 }
 
+
 static void publish_alert(struct mosquitto *mosq, Telemetry *device, char topic[128], enum Alert alert, AppContext *ctx){
     char *alertstring;
     double value;
@@ -155,7 +168,7 @@ static void publish_alert(struct mosquitto *mosq, Telemetry *device, char topic[
     char *json_str = cJSON_PrintUnformatted(json);
 
     if(json_str != NULL){
-        int src = mosquitto_publish(mosq, NULL, topic, (int)strlen(json_str), json_str, 0, false);
+        int src = mosquitto_publish(mosq, NULL, topic, (int)strlen(json_str), json_str, ctx->qos, false);
         logLine(ctx->log, "ALERT %s: %s\n", alertstring, json_str);
         printf("ALERT: %s %s (%.2f)\n", device->device_id, alertstring, value);
         if(src != MOSQ_ERR_SUCCESS){
@@ -175,7 +188,7 @@ static void on_connect(struct mosquitto *mosq, void *userdata, int rc)
     if(rc == 0){
         printf("Connected to %s:%d\n", ctx->host, ctx->port);
         logLine(ctx->log, "Connected to %s:%d\n", ctx->host, ctx->port);
-        int src = mosquitto_subscribe(mosq, NULL, "iot/devices/+/telemetry", 0);
+        int src = mosquitto_subscribe(mosq, NULL, "iot/devices/+/telemetry", ctx->qos);
         if (src != MOSQ_ERR_SUCCESS) {
             fprintf(stderr, "Subscribe failed: %s\n", mosquitto_strerror(src));
         }else{
@@ -200,6 +213,7 @@ static void on_disconnect(struct mosquitto *mosq, void *userdata, int rc) {
 static void on_message(struct mosquitto *mosq, void *userdata,
                        const struct mosquitto_message *msg) 
 {
+    
     AppContext *ctx = userdata;
     Telemetry t;
     if (!parseTelemetry(msg->payload, msg->payloadlen, &t)) {
@@ -207,11 +221,25 @@ static void on_message(struct mosquitto *mosq, void *userdata,
         logLine(ctx->log, "Invalid telemetry on %s\n", msg->topic);
         return;
     }
+
+    pthread_mutex_lock(&ctx->lock);
+
+    Telemetry *previous = findDevice(&ctx->deviceList, t.device_id);
+    bool isNew = (previous == NULL);
+    time_t timesincelm = 0;
+    if (!isNew) {
+        timesincelm = time(NULL) - previous->lastSeen;
+    }
+
     bool ok = updateDevice(ctx,&t);
+
+    pthread_mutex_unlock(&ctx->lock);
+
     if(!ok){
         fprintf(stderr, "could not add new device, device list might be full\n");
         logLine(ctx->log, "could not add new device, device list might be full\n");
     }
+    
     //printf("%s: %.*s\n", msg->topic, msg->payloadlen, (char *)msg->payload);
     time_t ts = (time_t)t.timestamp;
     struct tm tm;
@@ -220,45 +248,76 @@ static void on_message(struct mosquitto *mosq, void *userdata,
     char timeText[16];
     strftime(timeText, sizeof timeText, "%H:%M:%S", &tm);
     //printf("reading from %s:\n  temp: %.2f, humidity: %.2f, battery: %i, timestamp: [%s]\n",t.device_id,t.temperature,t.humidity,t.battery,timeText);
-    printf("\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\n",timeText,t.device_id,t.temperature,t.humidity,t.battery);
-    logLine(ctx->log,"\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\n",timeText,t.device_id,t.temperature,t.humidity,t.battery);
+    printf("\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\nTime since last message: %ld s\n",timeText,t.device_id,t.temperature,t.humidity,t.battery,timesincelm);
+    logLine(ctx->log,"\n[%s] Device: %s\nTemperature: %.2f C\nHumidity:    %.2f %%\nBattery:     %i %%\nTime since last message: %ld s\n",timeText,t.device_id,t.temperature,t.humidity,t.battery,timesincelm);
 
     //publish alerts
     char topic[128];
     snprintf(topic, sizeof topic, "iot/devices/%s/alert", t.device_id);
 
-    if(t.temperature>30){
+    if(t.temperature>ctx->tempT){
         publish_alert(mosq,&t,topic,HIGH_TEMPERATURE,ctx);    
     }
-    if(t.humidity>80){
+    if(t.humidity>ctx->humidT){
         publish_alert(mosq,&t,topic,HIGH_HUMIDITY,ctx);
     }
-    if(t.battery<20){
+    if(t.battery<ctx->batteryT){
         publish_alert(mosq,&t,topic,LOW_BATTERY,ctx);
     }
     
 }
 
 static void print_usage(const char *program) {
-    printf("Usage: %s [-H host] [-P port] [-o logfile] [-h]\n", program);
+    printf("Usage: %s [-H host] [-P port] [-o logfile] [-t temp] [-u humidity] [-b battery] [-h]\n", program);
     printf("  -H HOST  MQTT broker host (default: localhost)\n");
     printf("  -P PORT  MQTT broker port (default: 1883)\n");
     printf("  -o FILE  log received messages and alerts to FILE\n");
+    printf("  -t TEMP  high temperature threshold in C (default: 30)\n");
+    printf("  -u HUM   high humidity threshold in %% (default: 80)\n");
+    printf("  -b BAT   low battery threshold in %% (default: 20)\n");
+    printf("  -q QOS   MQTT QoS level, 0 or 1 (default: 0)\n");
     printf("  -h       show this help\n");
 }
 
+static void printSummary(AppContext *ctx) {
+    DeviceList snapshot;
+
+    pthread_mutex_lock(&ctx->lock);
+    snapshot = ctx->deviceList;
+    pthread_mutex_unlock(&ctx->lock);
+
+    time_t now = time(NULL);
+    printf("\nDevices list: (%zu)\n", snapshot.count);
+    logLine(ctx->log, "\nDevices list: (%zu)\n", snapshot.count);
+    for (size_t i = 0; i < snapshot.count; i++) {
+        const Telemetry *d = &snapshot.devices[i];
+        long long ago = (long long)(now - d->lastSeen);
+        const char *status = ago > OFFLINE_AFTER ? "OFFLINE" : "ONLINE";
+        printf("%-12s %6.2f C  %6.2f %%  %3d %%  last seen %3lld s ago  %s\n",
+               d->device_id, d->temperature, d->humidity, d->battery, ago, status);
+        logLine(ctx->log,"%-12s %6.2f C  %6.2f %%  %3d %%  last seen %3lld s ago  %s\n",
+               d->device_id, d->temperature, d->humidity, d->battery, ago, status);
+  
+    }
+    printf("--------------\n");
+    logLine(ctx->log, "--------------\n");
+}
 
 int main(int argc, char **argv)
 { 
     AppContext ctx = {0};
-
+    pthread_mutex_init(&ctx.lock, NULL);
     ctx.host = "localhost";
     ctx.port = 1883;
     ctx.log = NULL;
     char *logPath = NULL;
+    ctx.tempT = 30;
+    ctx.humidT = 80;
+    ctx.batteryT = 20;
+    ctx.qos = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "H:P:o:h")) != -1) {
+    while ((opt = getopt(argc, argv, "H:P:o:ht:u:b:q:")) != -1) {
         switch (opt) {
             case 'H':{ //host
                 ctx.host = optarg;
@@ -282,6 +341,49 @@ int main(int argc, char **argv)
             case 'h':{ //help
                 print_usage(argv[0]);
                 return 0;
+            }
+            case 't':{
+                char *end;
+                double tempt = strtod(optarg, &end);
+
+                if(end == optarg || *end != '\0' || !isfinite(tempt)){
+                    fprintf(stderr, "Invalid temperature threshold: %s\n", optarg);
+                    return 1;
+                }
+                ctx.tempT = tempt;
+                break;
+            }
+            case 'u':{
+                char *end;
+                double tempu = strtod(optarg, &end);
+
+                if(end == optarg || *end != '\0' || tempu < 0 || tempu > 100 || !isfinite(tempu)){
+                    fprintf(stderr, "Invalid humidity threshold: %s\n", optarg);
+                    return 1;
+                }
+                ctx.humidT = tempu;
+                break;
+            }
+            case 'b':{
+                char *end;
+                long longb = strtol(optarg, &end, 10);
+
+                if(end == optarg || *end != '\0' || longb < 0 || longb > 100){
+                    fprintf(stderr, "Invalid battery threshold: %s\n", optarg);
+                    return 1;
+                }
+                ctx.batteryT = longb;
+                break;
+            }
+            case 'q': {
+                char *end;
+                long value = strtol(optarg, &end, 10);
+                if (end == optarg || *end != '\0' || value < 0 || value > 1) {
+                    fprintf(stderr, "invalid QoS (use 0 or 1): %s\n", optarg);
+                    return 1;
+                }
+                ctx.qos = (int)value;
+                break;
             }
             default:{
                 print_usage(argv[0]);
@@ -334,8 +436,12 @@ int main(int argc, char **argv)
     }
     printf("connecting to %s:%i\n",ctx.host,ctx.port);
 
+    int seconds = 0;
     while (running) {
         sleep(1);
+        if (++seconds % 10 == 0) {
+            printSummary(&ctx);
+        }
     }
 
     mosquitto_disconnect(mosq);
@@ -345,7 +451,7 @@ int main(int argc, char **argv)
     if (ctx.log != NULL) {
         fclose(ctx.log);
     }
-
+    pthread_mutex_destroy(&ctx.lock);
 
     return 0;
 }

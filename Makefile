@@ -1,6 +1,6 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -Werror -g
-LDLIBS = -lmosquitto -lcjson
+CFLAGS = -Wall -Wextra -Werror -g -pthread
+LDLIBS = -lmosquitto -lcjson -lm -pthread
 
 all: iot_monitor
 
